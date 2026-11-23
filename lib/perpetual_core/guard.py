@@ -61,7 +61,7 @@ def decide(tool_name, args, user):
 def _current_user():
     try:
         from gateway.session_context import get_session_env
-        return get_session_env("HERMES_SESSION_USER_ID") or None
+        return (get_session_env("HERMES_SESSION_ACTOR_ID") or get_session_env("HERMES_SESSION_USER_ID")) or None
     except Exception:  # noqa: BLE001 — no gateway session (cron, CLI): treated as nobody
         return None
 

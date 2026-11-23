@@ -208,10 +208,10 @@ def ai_split(text, default_owner=None, people=None, files=None, client=None):
     from . import sharing, slackui
     from .settings import env
     if client is None:
-        if not env("ANTHROPIC_API_KEY"):
+        from . import ai
+        client = ai.client(timeout=45, max_retries=1)
+        if client is None:
             return None
-        import anthropic
-        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=45, max_retries=1)
     everyone = people if people is not None else slackui.people()
     attached = attachments_in(text) + [(str(f).rsplit("/", 1)[-1], str(f)) for f in (files or [])]
     body = _ATTACH.sub(" ", text or "").strip()

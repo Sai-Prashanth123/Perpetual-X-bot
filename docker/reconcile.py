@@ -262,7 +262,7 @@ def main(runtime=False):
     script_env = {k: shared.get(k) for k in ("DATABASE_URL", "XCONSOLE_API_KEY", "XCONSOLE_URL", "OWNER_SLACK_IDS",
                                              # meeting follow-up reads the agency's Read AI (encrypted token)
                                              "TOKEN_ENCRYPTION_KEY", "READAI_CLIENT_ID", "READAI_CLIENT_SECRET",
-                                             "VOYAGE_API_KEY", "ANTHROPIC_API_KEY", "PX_ROUTINE_MODEL",
+                                             "VOYAGE_API_KEY", "ANTHROPIC_API_KEY", "ANTHROPIC_API_KEY_2", "ANTHROPIC_API_KEY_3", "PX_ROUTINE_MODEL",
                                              "SEEDING_GITHUB_TOKEN", "SEEDING_REPO")}
     script_env["HQ_SLACK_CHANNEL"] = hq_channel
     script_env["SLACK_BOT_TOKEN"] = env("SLACK_BOT_TOKEN")      # jobs that DM receipts

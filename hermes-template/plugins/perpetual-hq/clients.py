@@ -21,7 +21,7 @@ DEFAULT_TZ = "Asia/Kolkata"
 def _requester():
     try:
         from gateway.session_context import get_session_env
-        return get_session_env("HERMES_SESSION_USER_ID") or None
+        return (get_session_env("HERMES_SESSION_ACTOR_ID") or get_session_env("HERMES_SESSION_USER_ID")) or None
     except Exception:  # noqa: BLE001 — not in a gateway turn (tests, CLI)
         return None
 

@@ -34,10 +34,10 @@ def understand(message, recent=(), bot_posts=(), who=None, client=None):
     if text.lower() in SKIP and not bot_posts and not recent:
         return None
     if client is None:
-        if not env("ANTHROPIC_API_KEY"):
+        from . import ai
+        client = ai.client(timeout=12, max_retries=0)
+        if client is None:
             return None
-        import anthropic
-        client = anthropic.Anthropic(api_key=env("ANTHROPIC_API_KEY"), timeout=12, max_retries=0)
     ctx = []
     for r in recent:
         ctx.append(f"THEM: {r['user_text'][:500]}\nBOT: {(r['reply_text'] or '')[:500]}")
