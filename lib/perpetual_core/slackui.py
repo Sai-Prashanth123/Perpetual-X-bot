@@ -45,8 +45,16 @@ def slack(method, **payload):
         data, ctype = json.dumps(payload).encode(), "application/json; charset=utf-8"
     req = urllib.request.Request(f"https://slack.com/api/{method}", method="POST", data=data,
                                  headers={"Authorization": f"Bearer {token}", "Content-Type": ctype})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        data = json.loads(r.read())
+    for attempt in range(4):
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                data = json.loads(r.read())
+            break
+        except urllib.error.HTTPError as e:
+            # rate limited: wait what Slack asks (capped) and try again, up to 3 times
+            if e.code != 429 or attempt == 3:
+                raise
+            time.sleep(min(float(e.headers.get("Retry-After") or 2 ** attempt), 30))
     if not data.get("ok"):
         raise SlackError(f"{method}: {data.get('error')} {data.get('needed') or ''}".strip())
     if method == "chat.postMessage" and not payload.get("thread_ts"):

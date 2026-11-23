@@ -603,3 +603,14 @@ CREATE TABLE IF NOT EXISTS bot_posts (
     at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS bot_posts_chat ON bot_posts(chat_id, at DESC);
+
+-- v22: "Pending over 1 week" List: one per week (keyed by its Monday), holds every open task older than 7 days.
+CREATE TABLE IF NOT EXISTS pending_lists (
+    week        DATE PRIMARY KEY,
+    list_id     TEXT NOT NULL,
+    url         TEXT,
+    columns     JSONB,
+    shared_at   TIMESTAMPTZ,
+    share_error TEXT,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);

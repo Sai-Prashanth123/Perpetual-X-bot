@@ -82,7 +82,7 @@ def main():
     conn = ledger.connect()
     ledger.ensure_schema(conn)
     conn.execute("DELETE FROM team_tasks WHERE list_id LIKE 'FLIST%%' OR status = ANY(%s)", (list(tasks.OPEN),))
-    for t in ("standup_config", "standup_runs", "standup_answers", "daily_lists"):
+    for t in ("standup_config", "standup_runs", "standup_answers", "daily_lists", "pending_lists"):
         conn.execute(f"DELETE FROM {t}")
     conn.commit()
     standup.update_config(conn, members=["UOWNER", "USHR"], excluded=[])
@@ -165,8 +165,36 @@ def main():
     tasks.update(conn, tasks.code(t2), by="USHR", status="done")
     check(fake.items[t2["list_item_id"]]["fields"][1]["checkbox"] is True, "done ticks the box on the new List")
 
+    # ---- older than a week: this week's "Pending over 1 week" List, a new one each Monday
+    old, _ = tasks.add(conn, [{"title": f"Old job {tag}", "owner": "Shravya"}], created_by="UOWNER", people=PEOPLE)
+    conn.execute("UPDATE team_tasks SET created_at = %s WHERE title = %s",
+                 (datetime(nxt.year, nxt.month, nxt.day, 9, tzinfo=IST) - timedelta(days=10), f"Old job {tag}"))
+    conn.commit()
+    lists.fill(conn, nxt, ["UOWNER", "USHR"])
+    monday = lists.week_start(nxt)
+    pend = lists.get_pending(conn, monday)
+    names = [c[1]["name"] for c in fake.calls if c[0] == "slackLists.create"]
+    check(pend and lists.pending_name(monday) in names and lists.pending_name(monday).startswith("Pending over 1 week"),
+          "a task older than 7 days gets this week's 'Pending over 1 week' List")
+    o = conn.execute("SELECT * FROM team_tasks WHERE title = %s", (f"Old job {tag}",)).fetchone()
+    check(o["list_id"] == pend["list_id"] and fake.items[o["list_item_id"]]["fields"][0]["text"].startswith(f"Old job {tag} (from "),
+          "it sits on the weekly List, marked with the day it was given")
+    young = conn.execute("SELECT * FROM team_tasks WHERE title = %s", (f"Undated {tag}",)).fetchone()
+    check(young["list_id"] == lists.get_daily(conn, nxt)["list_id"], "tasks younger than a week stay on the daily List")
+    check(lists.fill(conn, nxt, ["UOWNER", "USHR"]) == 0, "weekly List fill is idempotent")
+    fake.items[o["list_item_id"]]["fields"][1]["checkbox"] = True
+    check(tasks.code(o) in lists.sync(conn, nxt)["done"], "ticking it on the weekly List marks it done")
+    conn.execute("UPDATE team_tasks SET status = 'open', done_at = NULL WHERE id = %s", (o["id"],))
+    conn.commit()
+    nmon = monday + timedelta(days=7)
+    lists.fill(conn, nmon, ["UOWNER", "USHR"])
+    p2 = lists.get_pending(conn, nmon)
+    o = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (o["id"],)).fetchone()
+    check(p2 and p2["list_id"] != pend["list_id"] and o["list_id"] == p2["list_id"],
+          "next Monday: a new, separate weekly List with everything still pending")
+
     conn.execute("DELETE FROM team_tasks WHERE title LIKE %s", (f"%{tag}",))
-    for t in ("standup_config", "standup_runs", "standup_answers", "daily_lists"):
+    for t in ("standup_config", "standup_runs", "standup_answers", "daily_lists", "pending_lists"):
         conn.execute(f"DELETE FROM {t}")
     conn.commit()
     conn.close()

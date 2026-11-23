@@ -1,15 +1,22 @@
-"""The team's daily Slack List ("4-11-2026"): one to-do list per day with Name, Assignee, Due Date and a
-done checkbox, shared with the team. Tasks added anywhere (chat, standup, meetings) appear in it;
-ticking a box in Slack (or adding a row by hand) flows back into team_tasks every few minutes.
+"""The team's Slack Lists, each a to-do list with Name, Assignee, Due Date and a done checkbox, shared with the team:
+
+    daily   "23-11-2026"                          open tasks given in the last 7 days
+    weekly  "Pending over 1 week · 23-11-2026"    every open task older than 7 days; a new one each Monday
+
+Tasks added anywhere (chat, standup, meetings) appear in them; ticking a box in Slack (or adding a row by
+hand) flows back into team_tasks.
 
 Slack Lists API (paid plans): slackLists.create (todo_mode), slackLists.items.create / update / list,
 slackLists.access.set. Bot scopes lists:read + lists:write.
 """
 
 import json
-from datetime import date
+from datetime import date, timedelta
 
 from . import slackui
+
+STALE_DAYS = 7                                          # older than this -> the weekly "Pending over 1 week" List
+TABLES = {"daily_lists": "day", "pending_lists": "week"}
 
 
 def list_name(day):
@@ -37,11 +44,35 @@ def _cols(schema):
     return out
 
 
+def pending_name(monday):
+    return f"Pending over 1 week · {list_name(monday)}"
+
+
+def week_start(day):
+    return day - timedelta(days=day.weekday())
+
+
 def get_daily(conn, day):
     return conn.execute("SELECT * FROM daily_lists WHERE day = %s", (day,)).fetchone()
 
 
-def share(conn, lst, member_ids, slack=None):
+def get_pending(conn, monday):
+    row = conn.execute("SELECT * FROM pending_lists WHERE week = %s", (monday,)).fetchone()
+    return {**row, "day": row["week"]} if row else None
+
+
+def by_id(conn, list_id):
+    """The List row (daily or weekly) for a Slack list id, with its date under 'day'."""
+    if not list_id:
+        return None
+    row = conn.execute("SELECT * FROM daily_lists WHERE list_id = %s", (list_id,)).fetchone()
+    if row:
+        return row
+    row = conn.execute("SELECT * FROM pending_lists WHERE list_id = %s", (list_id,)).fetchone()
+    return {**row, "day": row["week"]} if row else None
+
+
+def share(conn, lst, member_ids, slack=None, table="daily_lists"):
     """Give the team write access (each person + the team channel). Records shared_at / share_error."""
     from .settings import env
     slack = slack or slackui.slack
@@ -64,8 +95,9 @@ def share(conn, lst, member_ids, slack=None):
             errors.append(f"{ch}: {e}")
     if errors:
         print(f"[agency-bot] daily List sharing: {'; '.join(errors)}", flush=True)
-    conn.execute("UPDATE daily_lists SET shared_at = CASE WHEN %s THEN now() END, share_error = %s WHERE day = %s",
-                 (ok and not errors, "; ".join(errors)[:1000] or None, lst["day"]))
+    key = TABLES[table]
+    conn.execute(f"UPDATE {table} SET shared_at = CASE WHEN %s THEN now() END, share_error = %s WHERE {key} = %s",
+                 (ok and not errors, "; ".join(errors)[:1000] or None, lst[key]))
     conn.commit()
     return {"ok": ok, "errors": errors}
 
@@ -73,10 +105,24 @@ def share(conn, lst, member_ids, slack=None):
 def ensure_daily(conn, day, member_ids, slack=None):
     """Today's List, created once and shared (write access) with the team. Sharing is retried on every
     call until it fully succeeds."""
+    return _ensure(conn, "daily_lists", day, list_name(day), member_ids, slack)
+
+
+def ensure_pending(conn, monday, member_ids, slack=None):
+    """This week's "Pending over 1 week" List (a new one every Monday), shared like the daily one."""
+    row = _ensure(conn, "pending_lists", monday, pending_name(monday), member_ids, slack)
+    return {**row, "day": row["week"]}
+
+
+def _ensure(conn, table, keyval, name, member_ids, slack=None):
     slack = slack or slackui.slack
-    row = get_daily(conn, day)
+    key = TABLES[table]
+
+    def get():
+        return conn.execute(f"SELECT * FROM {table} WHERE {key} = %s", (keyval,)).fetchone()
+    row = get()
     if not row:
-        r = slack("slackLists.create", name=list_name(day), todo_mode=True,
+        r = slack("slackLists.create", name=name, todo_mode=True,
                   schema=[{"key": "name", "name": "Name", "type": "text", "is_primary_column": True}])
         list_id = r["list_id"]
         cols = _cols((r.get("list_metadata") or {}).get("schema"))
@@ -85,16 +131,16 @@ def ensure_daily(conn, day, member_ids, slack=None):
             url = (slack("files.info", file=list_id).get("file") or {}).get("permalink")
         except Exception:  # noqa: BLE001
             pass
-        conn.execute("INSERT INTO daily_lists(day, list_id, url, columns) VALUES (%s,%s,%s,%s) "
-                     "ON CONFLICT (day) DO NOTHING", (day, list_id, url, json.dumps(cols)))
+        conn.execute(f"INSERT INTO {table}({key}, list_id, url, columns) VALUES (%s,%s,%s,%s) "
+                     f"ON CONFLICT ({key}) DO NOTHING", (keyval, list_id, url, json.dumps(cols)))
         conn.commit()
-        row = get_daily(conn, day)
+        row = get()
     if not row.get("shared_at"):
         try:
-            share(conn, row, member_ids, slack)
+            share(conn, row, member_ids, slack, table)
         except Exception:  # noqa: BLE001 — sharing failure must not lose the list
             pass
-        row = get_daily(conn, day)
+        row = get()
     return row
 
 
@@ -137,31 +183,44 @@ def add_task(conn, task, day=None, member_ids=None, slack=None):
     return _put(conn, lst, task, _carried_title(conn, task, day), slack)
 
 
+def since(task):
+    """The day a task was first given (its creation day)."""
+    c = task.get("created_at")
+    return c.date() if c else None
+
+
+def is_stale(task, day):
+    s = since(task)
+    return bool(s) and (day - s).days >= STALE_DAYS
+
+
 def _carried_title(conn, task, day):
-    """The task's title, plus '(from 5-11)' when it's pending from an earlier day."""
-    since = None
-    if task.get("list_id"):
-        old = conn.execute("SELECT day FROM daily_lists WHERE list_id = %s", (task["list_id"],)).fetchone()
-        since = old and old["day"]
-    if not since and task.get("created_at"):
-        since = task["created_at"].date()
-    if since and since < day:
-        return f"{task['title']} (from {since.day}-{since.month})"
+    """The task's title, plus '(from 5-11)' when it was given on an earlier day."""
+    s = since(task)
+    if s and s < day:
+        return f"{task['title']} (from {s.day}-{s.month})"
     return task["title"]
 
 
 def fill(conn, day, member_ids=None, slack=None):
-    """Bring every open task (everyone's, any due date, including ones pending from earlier days) onto
-    the day's List. Already-there tasks are skipped. Returns how many were added."""
+    """Every open task onto its List: the day's List if it was given in the last 7 days, else this week's
+    "Pending over 1 week" List. Already-there tasks are skipped. Returns how many were added."""
     from . import tasks
     slack = slack or slackui.slack
-    lst = ensure_daily(conn, day, member_ids, slack)
-    rows = conn.execute("""SELECT * FROM team_tasks WHERE status = ANY(%s) AND list_id IS DISTINCT FROM %s
-                           ORDER BY owner_name NULLS LAST, due NULLS LAST, id""",
-                        (list(tasks.OPEN), lst["list_id"])).fetchall()
+    daily = ensure_daily(conn, day, member_ids, slack)
+    pending = None
+    rows = conn.execute("""SELECT * FROM team_tasks WHERE status = ANY(%s)
+                           ORDER BY owner_name NULLS LAST, due NULLS LAST, id""", (list(tasks.OPEN),)).fetchall()
     n = 0
     for t in rows:
         try:
+            if is_stale(t, day):
+                pending = pending or ensure_pending(conn, week_start(day), member_ids, slack)
+                lst = pending
+            else:
+                lst = daily
+            if t.get("list_id") == lst["list_id"]:
+                continue
             _put(conn, lst, t, _carried_title(conn, t, day), slack)
             n += 1
         except Exception as e:  # noqa: BLE001 — one bad row must not stop the rest
@@ -174,7 +233,7 @@ def update_item(conn, task, slack=None):
     slack = slack or slackui.slack
     if not task.get("list_item_id"):
         return False
-    lst = conn.execute("SELECT * FROM daily_lists WHERE list_id = %s", (task["list_id"],)).fetchone()
+    lst = by_id(conn, task["list_id"])
     if not lst:
         return False
     fields = _item_fields(lst["columns"] or {}, task, _carried_title(conn, task, lst["day"]))
@@ -189,7 +248,7 @@ def set_done(conn, task, done=True, slack=None):
     slack = slack or slackui.slack
     if not task.get("list_item_id"):
         return False
-    lst = conn.execute("SELECT * FROM daily_lists WHERE list_id = %s", (task["list_id"],)).fetchone()
+    lst = by_id(conn, task["list_id"])
     col = ((lst or {}).get("columns") or {}).get("done")
     if not col:
         return False
@@ -203,13 +262,20 @@ def _field(item, col_id):
 
 
 def sync(conn, day, slack=None, created_by=None):
-    """Pull the List back: ticked boxes → task done; rows people added by hand → new tasks.
-    Returns {'done': [...codes], 'added': [...codes]}."""
+    """Pull today's List and this week's "Pending over 1 week" List back: ticked boxes → task done; rows
+    people added by hand → new tasks. Returns {'done': [...codes], 'added': [...codes]}."""
+    out = {"done": [], "added": []}
+    for lst in (get_daily(conn, day), get_pending(conn, week_start(day))):
+        if lst:
+            r = _sync_one(conn, lst, slack, created_by)
+            out["done"] += r["done"]
+            out["added"] += r["added"]
+    return out
+
+
+def _sync_one(conn, lst, slack=None, created_by=None):
     from . import tasks
     slack = slack or slackui.slack
-    lst = get_daily(conn, day)
-    if not lst:
-        return {"done": [], "added": []}
     cols = lst["columns"] or {}
     items, cursor = [], None
     for _ in range(10):
