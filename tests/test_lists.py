@@ -62,7 +62,9 @@ class FakeSlack:
             for c in kw["cells"]:
                 for fld in self.items[c["row_id"]]["fields"]:
                     if fld["column_id"] == c["column_id"]:
-                        fld["checkbox"] = c["checkbox"]
+                        for k in ("checkbox", "user"):
+                            if k in c:
+                                fld[k] = c[k]
             return {"ok": True}
         if method == "slackLists.items.list":
             return {"ok": True, "items": [i for i in self.items.values() if i.get("list", kw["list_id"]) == kw["list_id"]],
@@ -192,6 +194,25 @@ def main():
     o = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (o["id"],)).fetchone()
     check(p2 and p2["list_id"] != pend["list_id"] and o["list_id"] == p2["list_id"],
           "next Monday: a new, separate weekly List with everything still pending")
+
+    # ---- no assignee: open for anyone
+    DMS.clear()
+    free, _ = tasks.add(conn, [{"title": f"Run the ads {tag}", "owner": "nobody"}], created_by="UOWNER", people=PEOPLE)
+    f = conn.execute("SELECT * FROM team_tasks WHERE title = %s", (f"Run the ads {tag}",)).fetchone()
+    check(f["owner_slack"] is None and not DMS and fake.items[f["list_item_id"]]["fields"][2]["user"] == [],
+          "owner 'nobody' → open task, no assignee, nobody DMed")
+    check("anyone can take it" in tasks.line(f), "task line says it's open for anyone")
+    tasks.update(conn, tasks.code(f), by="UOWNER", owner="Shravya", people=PEOPLE)
+    f = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (f["id"],)).fetchone()
+    check(fake.items[f["list_item_id"]]["fields"][2]["user"] == ["USHR"], "giving it to someone sets the List assignee")
+    tasks.update(conn, tasks.code(f), by="UOWNER", owner="unassigned", people=PEOPLE)
+    f = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (f["id"],)).fetchone()
+    check(f["owner_slack"] is None and f["owner_name"] is None and fake.items[f["list_item_id"]]["fields"][2]["user"] == [],
+          "'remove the assignee' clears the owner and the List's Assignee")
+    fake.items[f["list_item_id"]]["fields"][2]["user"] = ["UOWNER"]
+    lists.sync(conn, lists.by_id(conn, f["list_id"])["day"])
+    f = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (f["id"],)).fetchone()
+    check(f["owner_slack"] == "UOWNER", "assignee set by hand in Slack syncs back")
 
     conn.execute("DELETE FROM team_tasks WHERE title LIKE %s", (f"%{tag}",))
     for t in ("standup_config", "standup_runs", "standup_answers", "daily_lists", "pending_lists"):

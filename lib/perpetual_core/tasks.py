@@ -47,6 +47,14 @@ def parse_due(v, today=None):
 
 # ---------------------------------------------------------------- owners
 
+NOBODY = {"nobody", "none", "no one", "noone", "unassigned", "anyone", "anybody", "open", "-", "null"}
+
+
+def is_nobody(who):
+    """owner = 'nobody' / 'unassigned' / 'anyone': an open task with no assignee, anyone can pick it up."""
+    return str(who or "").strip().lower().strip("'\".") in NOBODY
+
+
 def resolve_owner(who, people=None):
     """(slack_id, display_name, problem). Matches an email, a member id, or a unique name."""
     from . import slackui
@@ -225,7 +233,8 @@ def ai_split(text, default_owner=None, people=None, files=None, client=None):
         "Turn it into tasks, whatever its format (numbered, bullets, prose, mixed, typos):\n"
         "- One task per distinct thing someone has to do. Don't split one job into steps, don't merge separate jobs.\n"
         "- title: short imperative, without URLs, owner names or dates.\n"
-        "- owner: the teammate's full name exactly as in the list if the message gives it to someone, else ''.\n"
+        "- owner: the teammate's full name exactly as in the list if the message gives it to someone; 'nobody' if "
+        "it says the task is open for anyone / no assignee; else ''.\n"
         "- due: YYYY-MM-DD if a date/day is given for it ('tomorrow', 'by friday', 'EOD'), else ''.\n"
         "- links: every URL that belongs to THIS task, copied exactly. A URL that clearly applies to every task "
         "goes on every task.\n"
@@ -252,7 +261,9 @@ def ai_split(text, default_owner=None, people=None, files=None, client=None):
         if not title:
             continue
         oid = None
-        if (t.get("owner") or "").strip():
+        if is_nobody(t.get("owner")):
+            oid = "nobody"
+        elif (t.get("owner") or "").strip():
             oid, _, problem = resolve_owner(t["owner"], everyone)
             oid = None if problem else oid
         links = [u for u in real_links if any(u.startswith(x.rstrip("/.")) or x.startswith(u) for x in t.get("links") or [])]
@@ -296,7 +307,8 @@ def add(conn, items, created_by=None, people=None, notify_owners=True, source="m
         title = (it.get("title") or "").strip()
         if not title:
             continue
-        oid, oname, problem = resolve_owner(it.get("owner"), people) if it.get("owner") else (None, None, None)
+        oid, oname, problem = resolve_owner(it.get("owner"), people) \
+            if it.get("owner") and not is_nobody(it.get("owner")) else (None, None, None)
         if problem:
             problems.append({"title": title, "owner": it.get("owner"), "problem": problem})
         try:
@@ -353,7 +365,7 @@ def update(conn, task_code, by=None, status=None, due=None, owner=None, title=No
     row = conn.execute("SELECT * FROM team_tasks WHERE id = %s", (tid,)).fetchone()
     if not row:
         raise ValueError(f"no task {code(tid)}")
-    sets, vals = [], []
+    sets, vals, unassign = [], [], False
     if status:
         if status not in STATUSES:
             raise ValueError(f"status must be one of {', '.join(STATUSES)}")
@@ -363,7 +375,11 @@ def update(conn, task_code, by=None, status=None, due=None, owner=None, title=No
     if due is not None:
         sets.append("due = %s")
         vals.append(parse_due(due) if due else None)
-    if owner:
+    if owner and is_nobody(owner):                       # "remove the assignee" → open for anyone
+        sets += ["owner_slack = NULL", "owner_name = NULL"]
+        owner = None
+        unassign = True
+    elif owner:
         oid, oname, problem = resolve_owner(owner, people)
         if problem:
             raise ValueError(problem)
@@ -396,7 +412,7 @@ def update(conn, task_code, by=None, status=None, due=None, owner=None, title=No
             lists.set_done(conn, row, status == "done")
         except Exception:  # noqa: BLE001 — the List is a mirror; the task itself is updated
             pass
-    if new_links or new_files or title or due is not None or owner:
+    if new_links or new_files or title or due is not None or owner or unassign:
         try:
             from . import lists
             lists.update_item(conn, row)
@@ -484,7 +500,8 @@ def line(r, today=None):
     status = "" if r["status"] == "open" else f" · _{r['status']}_"
     extras = len(r.get("links") or []) + len(r.get("files") or [])
     clip = f" · 🔗{extras}" if extras else ""
-    return f"• *{code(r)}* {r['title']}{client}{due}{status}{clip}"
+    open_to_all = "" if r.get("owner_slack") else " · _open, anyone can take it_"
+    return f"• *{code(r)}* {r['title']}{client}{due}{status}{open_to_all}{clip}"
 
 
 def listing(conn, owner_id=None, status="open", client=None, overdue=False, limit=50):
@@ -615,7 +632,8 @@ _ITEM = {"type": "object", "properties": {"title": _S, "owner": _S, "due": _S, "
 
 TOOLS = [
     ("task_add", task_add,
-     "Add team tasks (one, or several with items). owner = a teammate's name, @handle, Slack id or email; "
+     "Add team tasks (one, or several with items). owner = a teammate's name, @handle, Slack id or email, or "
+     "'nobody' for an open task with no assignee that anyone can pick up (no DM is sent); "
      "due = YYYY-MM-DD, 'today', 'tomorrow', 'friday', 'in 3 days'. Owners get a DM. Use for 'add a task for …', "
      "meeting action items (source 'meeting', source_ref = meeting id) and standup answers (source 'standup'). "
      "ALWAYS pass every doc, link and file the person mentions or attaches: links = URLs (Google Docs/Sheets/Slides/"
@@ -637,6 +655,8 @@ TOOLS = [
     ("task_update", task_update,
      "Update a task by code (TASK-12): status open|doing|blocked|done|dropped, new due date, new owner (DMed), "
      "title, or a note. Use for 'done TASK-12', 'move TASK-3 to Friday', 'give TASK-5 to Shravya'. "
+     "owner='nobody' removes the assignee (task stays open for anyone; also cleared on the Slack List): use it "
+     "for 'remove me as assignee', 'no assignee', 'open for all'. Tasks do NOT need an owner. "
      "links / files add material to an existing task ('add this doc/canvas to TASK-40'): the owner gets access "
      "(Google files shared in Drive, Slack canvases shared, files uploaded to their DM) and a DM, and the "
      "task's List row is updated. Several tasks: call task_update once per task, in parallel.",

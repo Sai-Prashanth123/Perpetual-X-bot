@@ -155,10 +155,11 @@ def _rt_links(text, links):
     return rt
 
 
-def _item_fields(cols, task, title):
+def _item_fields(cols, task, title, clear=False):
+    """The row's cells. clear=True (an update) also blanks the Assignee of a task nobody owns."""
     fields = [{"column_id": cols["name"], "rich_text": _rt_links(title, task.get("links"))}] if cols.get("name") else []
-    if task.get("owner_slack") and cols.get("assignee"):
-        fields.append({"column_id": cols["assignee"], "user": [task["owner_slack"]]})
+    if cols.get("assignee") and (task.get("owner_slack") or clear):
+        fields.append({"column_id": cols["assignee"], "user": [task["owner_slack"]] if task.get("owner_slack") else []})
     if task.get("due") and cols.get("due"):
         fields.append({"column_id": cols["due"], "date": [task["due"].isoformat()]})
     return fields
@@ -236,7 +237,7 @@ def update_item(conn, task, slack=None):
     lst = by_id(conn, task["list_id"])
     if not lst:
         return False
-    fields = _item_fields(lst["columns"] or {}, task, _carried_title(conn, task, lst["day"]))
+    fields = _item_fields(lst["columns"] or {}, task, _carried_title(conn, task, lst["day"]), clear=True)
     if not fields:
         return False
     slack("slackLists.items.update", list_id=task["list_id"],
@@ -300,6 +301,11 @@ def _sync_one(conn, lst, slack=None, created_by=None):
             elif not ticked and task["status"] == "done":
                 conn.execute("UPDATE team_tasks SET status = 'open', done_at = NULL, updated_at = now() WHERE id = %s",
                              (task["id"],))
+            if cols.get("assignee"):                     # assignee changed or cleared by hand in Slack
+                who = ((_field(it, cols["assignee"]) or {}).get("user") or [None])[0]
+                if who != task["owner_slack"]:
+                    conn.execute("UPDATE team_tasks SET owner_slack = %s, owner_name = %s, updated_at = now() "
+                                 "WHERE id = %s", (who, slackui.person_name(who) if who else None, task["id"]))
             continue
         if not title:
             continue
