@@ -11,6 +11,7 @@
     python -m perpetual_core.jobs meetings-pending              # cron monitor: finished meetings to follow up
     python -m perpetual_core.jobs tasks-remind                  # DM owners what's due today / overdue
     python -m perpetual_core.jobs standup-tick                  # standup questions + summary at the right time
+    python -m perpetual_core.jobs li-updates                    # LinkedIn clients: new posts, daily + weekly update
 
 Cron scripts run as plain subprocesses, outside any profile's secret scope, so shared
 settings are read from the file the boot reconciler writes (PERPETUAL_SHARED_ENV).
@@ -146,6 +147,11 @@ def main(argv):
                     print(f"posted {line}", file=sys.stderr)
             except audience.AudienceError as e:
                 print(f"skipped {cmd}: {e}", file=sys.stderr)
+        elif cmd == "li-updates":
+            # LinkedIn clients with updates on: new posts → their channel; daily update (Mondays: weekly).
+            from . import linkedin
+            for line in linkedin.tick(conn):
+                print(line, file=sys.stderr)          # stdout stays empty: the posts go straight to Slack
         elif cmd == "brain-bootstrap":
             # One-time "childhood": score the whole conversation history so sleep can learn from it.
             from . import brain

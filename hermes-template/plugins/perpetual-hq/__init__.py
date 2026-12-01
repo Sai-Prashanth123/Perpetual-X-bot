@@ -237,6 +237,8 @@ def register(ctx):
     from perpetual_core import audience, sharing
     audience.register(ctx)       # Audience Seeding: engage lists, proven patterns, seed maps, reports
     sharing.register(ctx)        # slack_send (anyone, with docs/files) + slack_api (owners: any Slack method)
+    from perpetual_core import linkedin
+    linkedin.register(ctx)       # LinkedIn clients: linkedin_posts, client_li_updates (#li- channel updates)
     for action_id, callback in proactive.ACTIONS:      # Useful / Not now / Never
         ctx.register_slack_action_handler(action_id, callback)
     from . import studio_hq

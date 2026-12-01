@@ -614,3 +614,30 @@ CREATE TABLE IF NOT EXISTS pending_lists (
     share_error TEXT,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- v23: LinkedIn updates in a client's channel (each new post, daily engagement, Monday summary).
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS li_updates BOOLEAN NOT NULL DEFAULT false;
+CREATE TABLE IF NOT EXISTS li_posts (
+    activity_id   TEXT PRIMARY KEY,
+    handle        TEXT NOT NULL,
+    url           TEXT,
+    posted_at     TIMESTAMPTZ,
+    headline      TEXT,
+    text          TEXT,
+    is_repost     BOOLEAN NOT NULL DEFAULT false,
+    reactions     INT NOT NULL DEFAULT 0,
+    comments      INT NOT NULL DEFAULT 0,
+    followers     INT,
+    top_comments  JSONB,
+    day_reactions INT,
+    day_comments  INT,
+    announced_at  TIMESTAMPTZ,
+    first_seen    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS li_posts_handle ON li_posts(handle, posted_at DESC);
+CREATE TABLE IF NOT EXISTS li_runs (
+    handle  TEXT NOT NULL,
+    day     DATE NOT NULL,
+    at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (handle, day)
+);

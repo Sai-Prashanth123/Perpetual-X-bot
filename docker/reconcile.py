@@ -436,6 +436,12 @@ def main(runtime=False):
     write_script(DATA, "px_notion.py", ["notion-sync"])
     write_script(DATA, "px_scorecard.py", ["scorecard-tick"])
     write_script(DATA, "px_proactive.py", ["proactive-pending"])
+    write_script(DATA, "px_linkedin.py", ["li-updates"])
+    # LinkedIn clients with channel updates on: HQ answers in their #li- channel too (no route → HQ profile).
+    for r in conn.execute("""SELECT slack_channel FROM clients WHERE active AND platform = 'linkedin'
+                             AND li_updates AND slack_channel IS NOT NULL""").fetchall():
+        if str(r["slack_channel"]) not in channels:
+            channels.append(str(r["slack_channel"]))
     # The bot converses only in client channels (and DMs, which Slack never gates). The report
     # channel is deliberately left out, so messages there are ignored. An empty allowlist would
     # mean "every channel", hence the placeholder while there are no clients yet.
@@ -783,6 +789,10 @@ def hq_jobs(deliver, learn_model):
         # summary + reports go to HQ and each client's Engage list to their channel. Model-free.
         {"name": "px-audience", "schedule": "20 */2 * * *", "prompt": "",
          "args": ["--deliver", deliver, "--no-agent", "--script", "px_audience.py"]},
+        # LinkedIn clients (li_updates on): new posts, a daily engagement update from 10:00, Monday summary,
+        # posted straight to each client's #li- channel. Model-free, stdout empty.
+        {"name": "px-linkedin", "schedule": "0 8-22/2 * * *", "prompt": "",
+         "args": ["--deliver", deliver, "--no-agent", "--script", "px_linkedin.py"]},
         # Self-healing chats: a restart mid-answer freezes that chat (✅ but no reply); un-stick it and
         # tell the person to resend. Every profile, every chat. Model-free, silent when nothing's stuck.
         {"name": "px-heal", "schedule": "every 2m", "prompt": "",
