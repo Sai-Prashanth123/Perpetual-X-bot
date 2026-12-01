@@ -172,11 +172,11 @@ def main():
     check(rows >= 126 + 3 + 3, "long tables appended in chunks (all 125 post rows present)")
     li = pages[2]
     check(li["properties"]["title"]["title"][0]["text"]["content"] == "Max P - LinkedIn Monthly Report · November 2026"
-          and li["icon"]["emoji"] == "💼", "LinkedIn report page")
+          and li["icon"]["external"]["url"].endswith("_400x400.jpg"), "LinkedIn report page with the profile photo")
     check(len(dms) == 1 and dms[0][0] == ["UOWNER", "UOWNER2"] and dms[0][1].count("•") == 2
           and "Client Reports" in dms[0][1], "owners get one DM with both links")
 
-    ld = reports.li_data(clients["maxp_t"], D(2026, 11, 1), D(2026, 11, 30), tz, con)
+    ld = reports.li_data(clients["maxp_t"], D(2026, 11, 1), D(2026, 11, 30), tz, con, lambda k, h: None)
     check(len(ld["posts"]) == 3 and ld["totals"]["reactions"] == 60 and ld["engagers"][0]["comments"] == 3
           and ld["followers"] == 14002 and ld["followers_change"] == 2, "LinkedIn numbers (reposts left out)")
 

@@ -116,6 +116,20 @@ def fxprofile(handle, fetch=None):
             "banner": f"{u['banner_url']}/1500x500" if u.get("banner_url") else None}
 
 
+def public_photo(kind, handle, probe=None):
+    """A public profile photo when the scraper has none (unavatar.io: LinkedIn / X). None if not found."""
+    url = f"https://unavatar.io/{kind}/{handle}?fallback=false"
+    if probe:
+        return url if probe(url) else None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            ok = r.status == 200 and (r.headers.get("Content-Type") or "").startswith("image/")
+        return url if ok else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def x_data(handle, start, end, tz, request=None, profile=None):
     if request is None:
         from . import console
@@ -173,11 +187,12 @@ def x_data(handle, start, end, tz, request=None, profile=None):
     me = fxprofile(handle, profile)
     return {"platform": "x", "posts": posts, "articles": [t for t in posts if t.get("article_title")],
             "totals": totals, "avg": avg, "median": median, "excl": excl, "engagers": engagers,
-            "unique_engagers": len(engagers), "avatar": me.get("avatar"), "banner": me.get("banner"),
+            "unique_engagers": len(engagers), "avatar": me.get("avatar") or (None if profile else public_photo("x", handle)),
+            "banner": me.get("banner"),
             "followers": me.get("followers")}
 
 
-def li_data(client, start, end, tz, request=None):
+def li_data(client, start, end, tz, request=None, photo=None):
     lo, hi = _window(start, end, tz)
     posts = []
     for p in linkedin.fetch(client, request):
@@ -203,7 +218,7 @@ def li_data(client, start, end, tz, request=None):
                        "comments": sum(_n(p.get("comment_count")) for p in posts)},
             "avg": avg, "median": median, "excl": excl, "engagers": engagers, "unique_engagers": len(engagers),
             "followers": fol[-1] if fol else None, "followers_change": (fol[-1] - fol[0]) if len(fol) > 1 else None,
-            "avatar": None, "banner": None}
+            "avatar": (photo or public_photo)("linkedin", linkedin.vanity(client)), "banner": None}
 
 
 # ---------------------------------------------------------------- Notion blocks
@@ -477,7 +492,8 @@ def make(conn, client, start, end, tok=None, call=None, request=None, profile=No
     tz = ZoneInfo(standup.config(conn)["timezone"])
     conn.commit()            # gathering takes minutes: never sit in an open transaction (Neon drops it)
     platform = "linkedin" if client["platform"] == "linkedin" else "x"
-    data = (li_data(client, start, end, tz, request) if platform == "linkedin"
+    photo = (lambda kind, h: profile(h).get("avatar")) if profile else None
+    data = (li_data(client, start, end, tz, request, photo) if platform == "linkedin"
             else x_data(client["handle"], start, end, tz, request, profile))
     top, toggles = page_blocks(client, data, start, end, notes)
     w = ledger.connect()     # a fresh connection for the writes (the first may have been dropped meanwhile)
