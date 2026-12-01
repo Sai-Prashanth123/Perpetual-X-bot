@@ -296,7 +296,7 @@ def commentary(data, tops):
               + json.dumps(facts, ensure_ascii=False))
     for attempt in range(3):                 # busy / rate-limited: wait and try again
         try:
-            r = client.messages.create(model=env("PX_ROUTINE_MODEL") or "claude-haiku-5-5", max_tokens=600,
+            r = client.messages.create(model=env("PX_ROUTINE_MODEL") or "claude-haiku-5-5", max_tokens=2500,
                                        messages=[{"role": "user", "content": prompt}])
             txt = "".join(getattr(b, "text", "") for b in r.content)
             out = json.loads(txt[txt.index("["): txt.rindex("]") + 1])
