@@ -99,11 +99,16 @@ def fxprofile(handle, fetch=None):
     """Public X profile (bio, followers, verified, photo, banner) via api.fxtwitter.com; {} on failure."""
     if fetch:
         return fetch(handle) or {}
-    try:
-        req = urllib.request.Request(f"https://api.fxtwitter.com/{handle}", headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            u = (json.loads(r.read()) or {}).get("user") or {}
-    except Exception:  # noqa: BLE001
+    u = {}
+    for attempt in range(3):                 # it rate-limits bursts: back off and retry
+        try:
+            req = urllib.request.Request(f"https://api.fxtwitter.com/{handle}", headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                u = (json.loads(r.read()) or {}).get("user") or {}
+            break
+        except Exception:  # noqa: BLE001
+            time.sleep(2 * (attempt + 1))
+    if not u:
         return {}
     return {"name": u.get("name"), "bio": u.get("description") or "", "followers": u.get("followers"),
             "verified": bool((u.get("verification") or {}).get("verified")),
@@ -164,7 +169,7 @@ def x_data(handle, start, end, tz, request=None, profile=None):
         p.update({k: v for k, v in fxprofile(p["handle"], profile).items() if k in ("name", "bio", "followers",
                                                                                    "verified")})
         if not profile:
-            time.sleep(0.15)
+            time.sleep(0.4)
     me = fxprofile(handle, profile)
     return {"platform": "x", "posts": posts, "articles": [t for t in posts if t.get("article_title")],
             "totals": totals, "avg": avg, "median": median, "excl": excl, "engagers": engagers,
@@ -284,17 +289,22 @@ def commentary(data, tops):
                       "times_average": round(main / avg, 1), "share_of_period_pct": round(100 * main / total),
                       "has_media_link": "t.co/" in (p.get("text") or "")})
     prompt = ("You write one short, factual sentence of analysis for each of these top social posts in a client's "
-              "monthly report (why it stood out, using ONLY the given numbers and text; no hype, no invented "
-              "facts; under 30 words each). Reply with a JSON array of strings, one per post, same order.\n\n"
+              "monthly report. The post's counts are already shown right before your sentence, so do NOT repeat "
+              "them; say why it stood out (format, hook, topic, how many times the average, its share of the "
+              "period, saves vs likes). Use ONLY the given numbers and text; no hype, no invented facts; under 30 "
+              "words each. Reply with a JSON array of strings, one per post, same order.\n\n"
               + json.dumps(facts, ensure_ascii=False))
-    try:
-        r = client.messages.create(model=env("PX_ROUTINE_MODEL") or "claude-haiku-5-5", max_tokens=600,
-                                   messages=[{"role": "user", "content": prompt}])
-        txt = "".join(getattr(b, "text", "") for b in r.content)
-        out = json.loads(txt[txt.index("["): txt.rindex("]") + 1])
-        return [str(s).strip() for s in out][:len(tops)]
-    except Exception:  # noqa: BLE001
-        return []
+    for attempt in range(3):                 # busy / rate-limited: wait and try again
+        try:
+            r = client.messages.create(model=env("PX_ROUTINE_MODEL") or "claude-haiku-5-5", max_tokens=600,
+                                       messages=[{"role": "user", "content": prompt}])
+            txt = "".join(getattr(b, "text", "") for b in r.content)
+            out = json.loads(txt[txt.index("["): txt.rindex("]") + 1])
+            return [str(s).strip() for s in out][:len(tops)]
+        except Exception as e:  # noqa: BLE001
+            print(f"highlights commentary failed: {str(e)[:160]}", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+    return []
 
 
 def page_blocks(client, data, start, end, notes=None):
@@ -346,7 +356,8 @@ def page_blocks(client, data, start, end, notes=None):
             if m["reposts"] >= 10:
                 nums += f", {_fmt(m['reposts'])} reposts"
         else:
-            nums = f"{_fmt(m['reactions'])} reactions, {_fmt(m['comments'])} comments"
+            nums = (f"{_fmt(m['reactions'])} reaction{'s' * (m['reactions'] != 1)}, "
+                    f"{_fmt(m['comments'])} comment{'s' * (m['comments'] != 1)}")
         rich = (_rt(head, True) + _rt(_post_title(p, data["platform"]), link=p.get("url"))
                 + _rt(f" - {nums}.", True))
         if i < len(notes) and notes[i]:
