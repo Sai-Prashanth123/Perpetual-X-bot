@@ -162,7 +162,7 @@ def main(argv):
                 lines = reports.tick(conn)
             else:
                 start, end = date.fromisoformat(argv[1]), date.fromisoformat(argv[2])
-                want = {h.lower() for h in argv[3:]}
+                want = {h.lower() for h in argv[3:] if not h.startswith("--")}
                 cl = conn.execute("""SELECT * FROM clients WHERE active AND report_day IS NOT NULL
                                      ORDER BY handle""").fetchall()
                 lines = reports.run(conn, [(c, start, end) for c in cl if not want or c["handle"].lower() in want],
