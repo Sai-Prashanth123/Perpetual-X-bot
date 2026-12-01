@@ -209,12 +209,16 @@ def tick(conn, now=None, slack=None, request=None):
     for c in watched(conn):
         try:
             refresh(conn, c, request)
-        except Exception as e:  # noqa: BLE001 — console down: post what we already have, try again next run
+        except Exception as e:  # noqa: BLE001 — console down: nothing posted; the next run tries again
             conn.rollback()
-            out.append(f"{c['handle']}: couldn't read LinkedIn posts: {e}")
+            out.append(f"{c['handle']}: couldn't read LinkedIn posts, skipped: {str(e)[:120]}")
+            continue          # never a daily "no posts" update built from data we couldn't read
         n = announce_new(conn, c, slack, tz, now)
         if n:
             out.append(f"{c['handle']}: {n} new post(s)")
+        if not conn.execute("SELECT 1 FROM li_posts WHERE handle = %s LIMIT 1", (c["handle"],)).fetchone():
+            out.append(f"{c['handle']}: no LinkedIn posts harvested yet, skipped")
+            continue
         if now.hour >= DAILY_HOUR:
             got = conn.execute("""INSERT INTO li_runs(handle, day) VALUES (%s,%s) ON CONFLICT DO NOTHING
                                   RETURNING handle""", (c["handle"], now.date())).fetchone()

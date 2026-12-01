@@ -106,6 +106,16 @@ def main():
     check("LinkedIn week" in slack.posts[-1]["text"] and "Best:" in slack.posts[-1]["text"]
           and "Followers:" in slack.posts[-1]["text"], "Monday: weekly summary (posts, best post, followers)")
 
+    # console down → nothing posted, and the day's update isn't used up
+    class Down:
+        def __call__(self, *a, **k):
+            raise RuntimeError("console GET /harvest/posts -> HTTP 502")
+    n = len(slack.posts)
+    linkedin.tick(conn, monday + timedelta(days=1), slack, Down())
+    check(len(slack.posts) == n, "console down → no misleading 'no posts' update")
+    linkedin.tick(conn, monday + timedelta(days=1, hours=2), slack, console)
+    check(len(slack.posts) == n + 1 and "last 7 days" in slack.posts[-1]["text"], "next run after it's back: the daily update")
+
     # turned off → nothing
     conn.execute("UPDATE clients SET li_updates = false WHERE handle = 'gil_t'")
     conn.commit()
