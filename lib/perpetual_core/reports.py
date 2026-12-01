@@ -475,10 +475,19 @@ def make(conn, client, start, end, tok=None, call=None, request=None, profile=No
     if tok is None:
         tok = connections.token(conn, connections.AGENCY, "notion")
     tz = ZoneInfo(standup.config(conn)["timezone"])
+    conn.commit()            # gathering takes minutes: never sit in an open transaction (Neon drops it)
     platform = "linkedin" if client["platform"] == "linkedin" else "x"
     data = (li_data(client, start, end, tz, request) if platform == "linkedin"
             else x_data(client["handle"], start, end, tz, request, profile))
     top, toggles = page_blocks(client, data, start, end, notes)
+    w = ledger.connect()     # a fresh connection for the writes (the first may have been dropped meanwhile)
+    try:
+        return _publish(w, client, start, end, tok, call, data, top, toggles, platform, old)
+    finally:
+        w.close()
+
+
+def _publish(conn, client, start, end, tok, call, data, top, toggles, platform, old):
     h = hub(conn, tok, call)
     title = report_title(client, platform, start, end)
     page = write_page(tok, h["page_id"], title, data, top, toggles, call)
@@ -526,17 +535,24 @@ def run(conn, items, tok=None, call=None, request=None, profile=None, dm=None, n
             tok = connections.token(conn, connections.AGENCY, "notion")
         except connections.NotConnected as e:
             return [f"skipped: {e}"]
+    conn.commit()
     for c, start, end in items:
+        ic = ledger.connect()            # one short-lived connection per report (each takes minutes)
         try:
-            r = make(conn, c, start, end, tok, call, request, profile, notes, remake)
+            r = make(ic, c, start, end, tok, call, request, profile, notes, remake)
         except Exception as e:  # noqa: BLE001 — console / Notion down: the next run tries again
-            conn.rollback()
             lines.append(f"{c['handle']}: failed, will retry: {str(e)[:200]}")
             continue
+        finally:
+            ic.close()
         lines.append(f"{c['handle']}: {r['title']} → {r['url']}")
         if not r.get("existing"):
             made.append(r)
-    h = conn.execute("SELECT url FROM report_hub WHERE id = 1").fetchone()
+    hc = ledger.connect()
+    try:
+        h = hc.execute("SELECT url FROM report_hub WHERE id = 1").fetchone()
+    finally:
+        hc.close()
     _dm_owners(made, h and h["url"], dm)
     return lines
 
