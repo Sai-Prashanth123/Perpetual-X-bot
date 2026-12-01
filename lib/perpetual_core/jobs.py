@@ -12,6 +12,8 @@
     python -m perpetual_core.jobs tasks-remind                  # DM owners what's due today / overdue
     python -m perpetual_core.jobs standup-tick                  # standup questions + summary at the right time
     python -m perpetual_core.jobs li-updates                    # LinkedIn clients: new posts, daily + weekly update
+    python -m perpetual_core.jobs reports-tick                  # monthly client reports (Notion) when due
+    python -m perpetual_core.jobs reports-run START END [handle ...]   # make reports for a date range now
 
 Cron scripts run as plain subprocesses, outside any profile's secret scope, so shared
 settings are read from the file the boot reconciler writes (PERPETUAL_SHARED_ENV).
@@ -152,6 +154,21 @@ def main(argv):
             from . import linkedin
             for line in linkedin.tick(conn):
                 print(line, file=sys.stderr)          # stdout stays empty: the posts go straight to Slack
+        elif cmd in ("reports-tick", "reports-run"):
+            # Monthly client reports as public Notion pages; links DMed to the owners. stdout stays empty.
+            from datetime import date
+            from . import reports
+            if cmd == "reports-tick":
+                lines = reports.tick(conn)
+            else:
+                start, end = date.fromisoformat(argv[1]), date.fromisoformat(argv[2])
+                want = {h.lower() for h in argv[3:]}
+                cl = conn.execute("""SELECT * FROM clients WHERE active AND report_day IS NOT NULL
+                                     ORDER BY handle""").fetchall()
+                lines = reports.run(conn, [(c, start, end) for c in cl if not want or c["handle"].lower() in want],
+                                    remake="--remake" in argv)
+            for line in lines:
+                print(line, file=sys.stderr)
         elif cmd == "brain-bootstrap":
             # One-time "childhood": score the whole conversation history so sleep can learn from it.
             from . import brain

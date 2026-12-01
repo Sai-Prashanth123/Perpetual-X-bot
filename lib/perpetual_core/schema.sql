@@ -641,3 +641,22 @@ CREATE TABLE IF NOT EXISTS li_runs (
     at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (handle, day)
 );
+
+-- v24: monthly client reports as public Notion pages (report_day 30 = 1st-30th; 6 = 6th to 5th).
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS report_day SMALLINT;
+CREATE TABLE IF NOT EXISTS report_hub (
+    id      INT PRIMARY KEY,
+    page_id TEXT,
+    url     TEXT
+);
+CREATE TABLE IF NOT EXISTS monthly_reports (
+    handle       TEXT NOT NULL,
+    period_start DATE NOT NULL,
+    period_end   DATE NOT NULL,
+    platform     TEXT,
+    title        TEXT,
+    page_id      TEXT,
+    url          TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (handle, period_start)
+);

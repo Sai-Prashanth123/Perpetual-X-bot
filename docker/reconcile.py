@@ -437,6 +437,7 @@ def main(runtime=False):
     write_script(DATA, "px_scorecard.py", ["scorecard-tick"])
     write_script(DATA, "px_proactive.py", ["proactive-pending"])
     write_script(DATA, "px_linkedin.py", ["li-updates"])
+    write_script(DATA, "px_reports.py", ["reports-tick"])
     # LinkedIn clients with channel updates on: HQ answers in their #li- channel too (no route → HQ profile).
     for r in conn.execute("""SELECT slack_channel FROM clients WHERE active AND platform = 'linkedin'
                              AND li_updates AND slack_channel IS NOT NULL""").fetchall():
@@ -793,6 +794,9 @@ def hq_jobs(deliver, learn_model):
         # posted straight to each client's #li- channel. Model-free, stdout empty.
         {"name": "px-linkedin", "schedule": "0 8-22/2 * * *", "prompt": "",
          "args": ["--deliver", deliver, "--no-agent", "--script", "px_linkedin.py"]},
+        # Monthly client reports (Notion, public): due on the 30th / the 6th; hourly so a failure retries.
+        {"name": "px-reports", "schedule": "0 9-22 * * *", "prompt": "",
+         "args": ["--deliver", deliver, "--no-agent", "--script", "px_reports.py"]},
         # Self-healing chats: a restart mid-answer freezes that chat (✅ but no reply); un-stick it and
         # tell the person to resend. Every profile, every chat. Model-free, silent when nothing's stuck.
         {"name": "px-heal", "schedule": "every 2m", "prompt": "",
