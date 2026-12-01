@@ -480,7 +480,8 @@ def report_title(client, platform, start, end):
     return f"{client['display_name']} - {'X' if platform == 'x' else 'LinkedIn'} Monthly Report · {period_label(start, end)}"
 
 
-def make(conn, client, start, end, tok=None, call=None, request=None, profile=None, notes=None, remake=False):
+def make(conn, client, start, end, tok=None, call=None, request=None, profile=None, notes=None, remake=False,
+         instructions=None, custom=None):
     """Build and publish one report. Returns {"url", "title"}; reuses an existing one unless remake."""
     from . import connections, standup
     old = conn.execute("SELECT * FROM monthly_reports WHERE handle = %s AND period_start = %s",
@@ -496,6 +497,9 @@ def make(conn, client, start, end, tok=None, call=None, request=None, profile=No
     data = (li_data(client, start, end, tz, request, photo) if platform == "linkedin"
             else x_data(client["handle"], start, end, tz, request, profile))
     top, toggles = page_blocks(client, data, start, end, notes)
+    wants = "\n".join(x.strip() for x in (client.get("report_notes"), instructions) if x and x.strip())
+    if wants:                # the client's standing requirements + this request's: extra sections
+        toggles += (custom or custom_sections)(client, data, start, end, wants)
     w = ledger.connect()     # a fresh connection for the writes (the first may have been dropped meanwhile)
     try:
         return _publish(w, client, start, end, tok, call, data, top, toggles, platform, old)
@@ -583,6 +587,139 @@ def tick(conn, now=None, **kw):
     return run(conn, items, **kw) if items else []
 
 
+# ---------------------------------------------------------------- custom requirements
+
+def _facts(client, data, start, end):
+    """The report's data, compact, for the model to answer custom requirements from (nothing else)."""
+    x = data["platform"] == "x"
+    posts = [{"date": p["_at"].strftime("%Y-%m-%d"), "weekday": p["_at"].strftime("%A"),
+              "hour": p["_at"].hour, "title": _post_title(p, data["platform"]), "url": p.get("url"),
+              **({"article": bool(p.get("article_title")), "quote": bool(p.get("is_quote"))} if x else {}),
+              **_post_metrics(p, data["platform"]), **({"quotes": _n(p.get("quote_count"))} if x else {})}
+             for p in data["posts"]]
+    eng = [{k: v for k, v in e.items() if k in ("handle", "name", "followers", "qts", "replies", "total",
+                                                    "verified", "comments")} for e in data["engagers"][:40]]
+    return {"client": client["display_name"], "platform": data["platform"], "period": [str(start), str(end)],
+            "totals": data["totals"], "avg": data["avg"], "median": data["median"], "avg_excl_top": data["excl"],
+            "unique_engagers": data["unique_engagers"], "followers": data.get("followers"),
+            "posts": posts, "top_engagers": eng}
+
+
+def custom_sections(client, data, start, end, wants):
+    """Extra report sections for custom requirements, written by the model from the report's own data.
+    Returns [(toggle heading, blocks)]; a section saying what failed if the model can't answer."""
+    from . import ai, workspace
+    prompt = ("You add sections to a client's monthly social-media report (a Notion page). Requirements:\n"
+              f"{wants}\n\nWrite ONLY the requested sections, from ONLY the data below (no invented numbers; "
+              "if the data can't answer something, say so in one line). Format: each section starts with a line "
+              "'## <section title>' (an emoji first is fine), then short bullets ('- '), numbered lines, or "
+              "paragraphs; **bold** and [text](url) links allowed; no tables, no code blocks, no preamble.\n\n"
+              "DATA:\n" + json.dumps(_facts(client, data, start, end), ensure_ascii=False, default=str))
+    client_ai = ai.client(timeout=120, max_retries=1)
+    text = ""
+    for attempt in range(3):
+        if not client_ai:
+            break
+        try:
+            r = client_ai.messages.create(model=env("PX_REPORT_MODEL") or "claude-sonnet-5-5", max_tokens=6000,
+                                          messages=[{"role": "user", "content": prompt}])
+            text = "".join(getattr(b, "text", "") for b in r.content).strip()
+            if text:
+                break
+        except Exception as e:  # noqa: BLE001
+            print(f"custom sections failed: {str(e)[:160]}", file=sys.stderr)
+            time.sleep(5 * (attempt + 1))
+    if not text:
+        return [(_toggle("📌 Custom requirements"),
+                 [_b("paragraph", _rt("Couldn't write this section automatically (the model was unavailable). "
+                                      "Requirements: " + wants))])]
+    return md_sections(text, workspace.md_to_blocks)
+
+
+def md_sections(text, to_blocks=None, default_title="📌 Custom requirements"):
+    """'## Title' + markdown body → [(toggle heading, blocks)]. Text before the first '## ' is dropped; with
+    no '## ' at all the whole text is one section."""
+    if to_blocks is None:
+        from .workspace import md_to_blocks as to_blocks
+    text = re.sub(r"^```\w*\s*|\s*```$", "", (text or "").strip())
+    parts, cur = [], None
+    for line in text.splitlines():
+        m = re.match(r"^##\s+(.+)$", line.strip())
+        if m:
+            cur = [m.group(1).strip(), []]
+            parts.append(cur)
+        elif cur is not None:
+            cur[1].append(line)
+    if not parts and text:
+        parts = [[default_title, text.splitlines()]]
+    return [(_toggle(title[:180]), to_blocks("\n".join(body).strip())[:ROWS_PER_CALL] or [_b("paragraph", [])])
+            for title, body in parts]
+
+
+def add_section(conn, client, title, content, start=None, replace=True, tok=None, call=None):
+    """Append (or replace, same title) a toggle section on the client's report (latest, or the one starting
+    on `start`). Returns the report row."""
+    from . import connections
+    q = "SELECT * FROM monthly_reports WHERE handle = %s" + (" AND period_start = %s" if start else "") + \
+        " ORDER BY period_end DESC LIMIT 1"
+    rep = conn.execute(q, (client["handle"], start) if start else (client["handle"],)).fetchone()
+    if not rep:
+        raise RuntimeError(f"{client['display_name']} has no monthly report yet")
+    if tok is None:
+        tok = connections.token(conn, connections.AGENCY, "notion")
+    conn.commit()
+    sections = md_sections(content if content.lstrip().startswith("##") else f"## {title}\n{content}")
+    if replace:
+        want = {h["heading_2"]["rich_text"][0]["text"]["content"].strip().lower() for h, _ in sections}
+        kids = _api(tok, "GET", f"/blocks/{rep['page_id']}/children?page_size=100", None, call).get("results") or []
+        for b in kids:
+            if b.get("type") == "heading_2":
+                t = "".join(x.get("plain_text") or x.get("text", {}).get("content", "")
+                            for x in b["heading_2"].get("rich_text") or []).strip().lower()
+                if t in want:
+                    _api(tok, "DELETE", f"/blocks/{b['id']}", None, call)
+    for head, blocks in sections:
+        _api(tok, "PATCH", f"/blocks/{rep['page_id']}/children",
+             {"children": [{**head, "heading_2": {**head["heading_2"], "children": blocks}}]}, call)
+    return rep
+
+
+def do_request(req_id, make_fn=None, dm=None):
+    """Background job: make the requested report (remake, with its requirements) and DM the requester."""
+    from . import notify
+    conn = ledger.connect()
+    try:
+        r = conn.execute("UPDATE report_requests SET status = 'running' WHERE id = %s AND status = 'queued' "
+                         "RETURNING *", (req_id,)).fetchone()
+        conn.commit()
+        if not r:
+            return f"request {req_id}: not queued"
+        c = conn.execute("SELECT * FROM clients WHERE handle = %s", (r["handle"],)).fetchone()
+        who = [r["requested_by"]] if r["requested_by"] else notify.owners()
+        try:
+            res = (make_fn or make)(conn, c, r["period_start"], r["period_end"], remake=True,
+                                    instructions=r["instructions"])
+        except Exception as e:  # noqa: BLE001
+            conn.rollback()
+            w = ledger.connect()
+            w.execute("UPDATE report_requests SET status='failed', result=%s, done_at=now() WHERE id=%s",
+                      (str(e)[:500], req_id))
+            w.commit()
+            w.close()
+            (dm or notify.dm)(who, f"⚠️ Couldn't make {c['display_name']}'s report: {str(e)[:300]}. Ask me to try again.")
+            return f"request {req_id}: failed: {e}"
+        w = ledger.connect()
+        w.execute("UPDATE report_requests SET status='done', result=%s, done_at=now() WHERE id=%s",
+                  (res.get("url"), req_id))
+        w.commit()
+        w.close()
+        (dm or notify.dm)(who, f"📊 Done: <{res['url']}|{res['title']}>"
+                               + (" (with your requirements)" if r["instructions"] else ""))
+        return f"request {req_id}: {res['url']}"
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------- tools
 
 def _find(conn, who):
@@ -600,9 +737,18 @@ def _err(e):
     return json.dumps({"success": False, "error": str(e)})
 
 
+def _spawn(req_id):
+    import os
+    import subprocess
+    subprocess.Popen(["/opt/hermes/.venv/bin/python", "-m", "perpetual_core.jobs", "report-request", str(req_id)],
+                     env={**os.environ, "PYTHONPATH": "/opt/perpetual/pylib"}, start_new_session=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def monthly_report(params, **_):
     from . import connections, guard
-    if connections.current_user() not in guard.owners():
+    user = connections.current_user()
+    if user not in guard.owners():
         return _err("only the agency owners can make monthly reports by hand")
     conn = ledger.connect()
     try:
@@ -610,8 +756,57 @@ def monthly_report(params, **_):
         if not c:
             return _err(f"no active client {params.get('client')!r}")
         start, end = date.fromisoformat(params["start"]), date.fromisoformat(params["end"])
-        r = make(conn, c, start, end, remake=bool(params.get("remake")))
-        return _ok(**r, note="Public once the 'Client Reports' page is published to the web (done once).")
+        if end < start:
+            return _err("end is before start")
+        req = conn.execute("""INSERT INTO report_requests(handle, period_start, period_end, instructions, requested_by)
+                              VALUES (%s,%s,%s,%s,%s) RETURNING id""",
+                           (c["handle"], start, end, (params.get("instructions") or "").strip() or None,
+                            user)).fetchone()
+        conn.commit()
+        _spawn(req["id"])
+        return _ok(started=True, client=c["display_name"], period=[str(start), str(end)],
+                   standing_requirements=c.get("report_notes"),
+                   note="Being made in the background (5-15 minutes on this server); the person gets a DM with the "
+                        "link when it's ready. Any earlier report for the same period is replaced. Say exactly that.")
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    finally:
+        conn.close()
+
+
+def report_requirements(params, **_):
+    from . import connections, guard
+    if connections.current_user() not in guard.owners():
+        return _err("only the agency owners can change report requirements")
+    conn = ledger.connect()
+    try:
+        c = _find(conn, params.get("client"))
+        if not c:
+            return _err(f"no active client {params.get('client')!r}")
+        text = (params.get("requirements") or "").strip()
+        if params.get("append") and c.get("report_notes") and text:
+            text = c["report_notes"].rstrip() + "\n" + text
+        conn.execute("UPDATE clients SET report_notes = %s WHERE handle = %s", (text or None, c["handle"]))
+        conn.commit()
+        return _ok(client=c["display_name"], requirements=text or None,
+                   note="Used in every report from now on (scheduled and by hand). Existing reports are unchanged; "
+                        "remake one with monthly_report to apply them now.")
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+    finally:
+        conn.close()
+
+
+def report_section(params, **_):
+    conn = ledger.connect()
+    try:
+        c = _find(conn, params.get("client"))
+        if not c:
+            return _err(f"no active client {params.get('client')!r}")
+        start = date.fromisoformat(params["start"]) if params.get("start") else None
+        rep = add_section(conn, c, params.get("title") or "📌 Notes", params.get("content") or "", start,
+                          replace=params.get("replace", True))
+        return _ok(report=rep["title"], url=rep["url"], note="Section added at the end of the report.")
     except Exception as e:  # noqa: BLE001
         return _err(e)
     finally:
@@ -624,7 +819,7 @@ def client_reports(params, **_):
         h = conn.execute("SELECT url FROM report_hub WHERE id = 1").fetchone()
         rows = conn.execute("""SELECT r.handle, r.title, r.url, r.period_start, r.period_end FROM monthly_reports r
                                ORDER BY r.period_end DESC, r.handle LIMIT 20""").fetchall()
-        sched = conn.execute("""SELECT handle, display_name, platform, report_day FROM clients
+        sched = conn.execute("""SELECT handle, display_name, platform, report_day, report_notes FROM clients
                                 WHERE active AND report_day IS NOT NULL ORDER BY report_day, handle""").fetchall()
         return _ok(hub=h and h["url"], reports=rows, schedule=sched,
                    note="report_day 30 = made on the 30th for the 1st-30th; 6 = made on the 6th for the 6th of "
@@ -639,15 +834,34 @@ _S = {"type": "string"}
 TOOLS = [
     ("monthly_report", monthly_report,
      "Owners: make (or remake) a client's monthly report as a public Notion page (X or LinkedIn, by the "
-     "client's platform) for a date range, e.g. 'make Alex's report for Nov 1-30'. Returns the link.",
+     "client's platform) for a date range, in the background; the asker gets a DM with the link. Put any custom "
+     "requirements for this report in `instructions` (e.g. 'add a section on which weekday did best', 'list the "
+     "top 5 posts by bookmarks', 'compare articles vs short posts'); they become extra sections written from "
+     "the report's data. The standard sections (summary, metrics, highlights, posts, articles, engagers) are "
+     "always there.",
      {"client": {**_S, "description": "Client handle or name."},
       "start": {**_S, "description": "YYYY-MM-DD (first day, inclusive)."},
       "end": {**_S, "description": "YYYY-MM-DD (last day, inclusive)."},
-      "remake": {"type": "boolean", "description": "Rebuild even if a report for this period exists."}},
+      "instructions": {**_S, "description": "Custom requirements for this report (extra sections). Optional."}},
      ["client", "start", "end"]),
+    ("report_requirements", report_requirements,
+     "Owners: set a client's STANDING report requirements, used in every future monthly report (e.g. 'always "
+     "add a Top 5 by bookmarks section'). Empty requirements clears them.",
+     {"client": _S, "requirements": _S,
+      "append": {"type": "boolean", "description": "Add to the existing requirements instead of replacing."}},
+     ["client", "requirements"]),
+    ("report_section", report_section,
+     "Add (or replace, same title) a section at the end of a client's existing monthly report, with content you "
+     "wrote (markdown: '- ' bullets, numbered lines, **bold**, [text](url); several sections = several '## Title' "
+     "lines). Use for 'add X to Gil's report' when you already have the content; fast, no rebuild.",
+     {"client": _S, "title": {**_S, "description": "Section title (emoji first is fine)."},
+      "content": {**_S, "description": "Markdown body."},
+      "start": {**_S, "description": "Report's first day YYYY-MM-DD (default: the latest report)."},
+      "replace": {"type": "boolean", "description": "Replace a section with the same title (default true)."}},
+     ["client", "title", "content"]),
     ("client_reports", client_reports,
-     "Monthly client reports: the 'Client Reports' Notion link, the latest reports with links, and the "
-     "schedule (who gets one on the 30th / the 6th).", {}, []),
+     "Monthly client reports: the 'Client Reports' Notion link, the latest reports with links, the schedule "
+     "(who gets one on the 30th / the 6th) and each client's standing requirements.", {}, []),
 ]
 
 

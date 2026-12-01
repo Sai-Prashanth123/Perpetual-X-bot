@@ -15,6 +15,7 @@ os.environ.update(HQ_SLACK_CHANNEL="CHQ", OWNER_SLACK_IDS="UOWNER,UOWNER2")
 from perpetual_core import ledger, reports, standup  # noqa: E402
 
 UTC = timezone.utc
+NL = chr(10)
 
 
 def check(cond, msg):
@@ -197,6 +198,60 @@ def main():
     lines = reports.tick(conn, at.replace(hour=10), tok="t", call=notion, request=con, profile=profile,
                          dm=lambda users, text: dms.append((users, text)), notes=[])
     check(len(lines) == 1 and "6 Nov – 5 Dec 2026" in lines[0] and len(dms) == 2, "next hour: Alex's 6th report")
+
+    # custom requirements: standing (per client) + this request's → extra toggle sections at the end
+    secs = reports.md_sections(NL.join(["Sure!", "## 📅 Best weekday", "- **Tuesday**: 3 posts",
+                                        "## Top 5 by bookmarks", "1. [Post 2](https://x.com/2)"]))
+    check([h["heading_2"]["rich_text"][0]["text"]["content"] for h, _ in secs] == ["📅 Best weekday", "Top 5 by bookmarks"]
+          and secs[0][1][0]["type"] == "bulleted_list_item" and secs[1][1][0]["type"] == "numbered_list_item"
+          and all(h["heading_2"]["is_toggleable"] for h, _ in secs), "markdown → toggle sections (preamble dropped)")
+    check(reports.md_sections("just text")[0][0]["heading_2"]["rich_text"][0]["text"]["content"] == "📌 Custom requirements",
+          "no headings → one section")
+    conn.execute("UPDATE clients SET report_notes = 'Always add a Top 5 by bookmarks section' WHERE handle = 'alex_t'")
+    conn.commit()
+    seen = []
+    def custom(client, data, start, end, wants):
+        seen.append(wants)
+        return reports.md_sections(NL.join(["## Top 5 by bookmarks", "- a", "## 📅 Best weekday", "- b"]))
+    alex = conn.execute("SELECT * FROM clients WHERE handle = 'alex_t'").fetchone()
+    notion2 = Notion()
+    r = reports.make(conn, alex, D(2026, 11, 1), D(2026, 11, 30), tok="t", call=notion2, request=con, profile=profile,
+                     notes=[], remake=True, instructions="add which weekday did best", custom=custom)
+    check(seen == [NL.join(["Always add a Top 5 by bookmarks section", "add which weekday did best"])],"standing + one-off requirements both used")
+    heads = [b["children"][0]["heading_2"]["rich_text"][0]["text"]["content"] for m, p, b in notion2.calls
+             if m == "PATCH" and b.get("children") and b["children"][0]["type"] == "heading_2"]
+    check(heads[-2:] == ["Top 5 by bookmarks", "📅 Best weekday"] and heads[0] == "Highlights", "custom sections after the standard ones")
+    check(any(m == "PATCH" and p.startswith("/pages/") and b == {"archived": True} for m, p, b in notion2.calls),
+          "remake archives the old page")
+
+    # add a section to an existing report (replaces one with the same title)
+    class N3(Notion):
+        def __call__(self, method, path, body=None):
+            if method == "GET":
+                self.calls.append((method, path, body))
+                return {"results": [{"id": "h1", "type": "heading_2", "heading_2": {"rich_text": [{"plain_text": "Team notes"}]}},
+                                    {"id": "h2", "type": "heading_2", "heading_2": {"rich_text": [{"plain_text": "Highlights"}]}}]}
+            return super().__call__(method, path, body)
+    n3 = N3()
+    reports.add_section(conn, alex, "Team notes", "- signed 2 deals", tok="t", call=n3)
+    check(("DELETE", "/blocks/h1", None) in n3.calls and not any(p == "/blocks/h2" for _, p, _ in n3.calls),
+          "same-title section replaced, others kept")
+    added = [b for m, p, b in n3.calls if m == "PATCH"][0]["children"][0]
+    check(added["heading_2"]["rich_text"][0]["text"]["content"] == "Team notes"
+          and added["heading_2"]["children"][0]["type"] == "bulleted_list_item", "section appended as a toggle")
+
+    # a request from chat runs in the background and DMs the requester
+    rid = conn.execute("""INSERT INTO report_requests(handle, period_start, period_end, instructions, requested_by)
+                          VALUES ('alex_t','2026-11-01','2026-11-30','add weekday','UASKER') RETURNING id""").fetchone()["id"]
+    conn.commit()
+    got, dms2 = [], []
+    out = reports.do_request(rid, make_fn=lambda c, cl, s, e, **kw: got.append(kw) or {"url": "https://n/x", "title": "T"},
+                             dm=lambda u, t: dms2.append((u, t)))
+    st = conn.execute("SELECT status, result FROM report_requests WHERE id = %s", (rid,)).fetchone()
+    check(got == [{"remake": True, "instructions": "add weekday"}] and st["status"] == "done"
+          and dms2 == [(["UASKER"], "📊 Done: <https://n/x|T> (with your requirements)")], "chat request → made, requester DMed")
+    check(reports.do_request(rid, make_fn=lambda *a, **k: 1/0) == f"request {rid}: not queued", "a request runs once")
+    conn.execute("DELETE FROM report_requests")
 
     conn.execute("DELETE FROM clients WHERE handle IN ('alex_t','maxp_t')")
     for t in ("monthly_reports", "report_hub"):

@@ -660,3 +660,18 @@ CREATE TABLE IF NOT EXISTS monthly_reports (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (handle, period_start)
 );
+
+-- v25: custom report requirements (standing per client + one-off requests made in the background).
+ALTER TABLE clients ADD COLUMN IF NOT EXISTS report_notes TEXT;
+CREATE TABLE IF NOT EXISTS report_requests (
+    id           BIGSERIAL PRIMARY KEY,
+    handle       TEXT NOT NULL,
+    period_start DATE NOT NULL,
+    period_end   DATE NOT NULL,
+    instructions TEXT,
+    requested_by TEXT,
+    status       TEXT NOT NULL DEFAULT 'queued',
+    result       TEXT,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    done_at      TIMESTAMPTZ
+);

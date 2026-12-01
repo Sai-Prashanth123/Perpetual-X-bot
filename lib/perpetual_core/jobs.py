@@ -14,6 +14,7 @@
     python -m perpetual_core.jobs li-updates                    # LinkedIn clients: new posts, daily + weekly update
     python -m perpetual_core.jobs reports-tick                  # monthly client reports (Notion) when due
     python -m perpetual_core.jobs reports-run START END [handle ...]   # make reports for a date range now
+    python -m perpetual_core.jobs report-request ID             # one report asked for in chat (background)
 
 Cron scripts run as plain subprocesses, outside any profile's secret scope, so shared
 settings are read from the file the boot reconciler writes (PERPETUAL_SHARED_ENV).
@@ -154,6 +155,10 @@ def main(argv):
             from . import linkedin
             for line in linkedin.tick(conn):
                 print(line, file=sys.stderr)          # stdout stays empty: the posts go straight to Slack
+        elif cmd == "report-request":
+            # One report asked for in chat (with custom requirements); DMs the requester. Started detached.
+            from . import reports
+            print(reports.do_request(int(argv[1])), file=sys.stderr)
         elif cmd in ("reports-tick", "reports-run"):
             # Monthly client reports as public Notion pages; links DMed to the owners. stdout stays empty.
             from datetime import date
